@@ -1,9 +1,9 @@
 /**
- * Token Launch Radar - Primary Evaluation Runner (Model v3)
+ * Token Launch Radar - Primary Evaluation Runner (Model v4)
  *
- * Ingests sealed snapshot data, scores pre-token protocols via Bayesian empirical comps,
- * validates compliance against gate criteria, outputs ranked board and dashboard assets,
- * and compiles cryptographic dossier for evaluation.
+ * Ingests sealed snapshot data, scores pre-token protocols via robust hedonic regression
+ * calibrated on live peers, validates compliance against gate criteria, outputs ranked board
+ * and dashboard assets, and compiles cryptographic dossier for evaluation.
  */
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';

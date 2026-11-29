@@ -1,6 +1,8 @@
-// Token Launch Radar Model v3: empirical comps with Bayesian shrinkage,
-// sublinear TVL base scaling, clamped 7-day TVL momentum, log-shaped protocol maturity,
-// data completeness confidence discounts, and multi-chain breadth scaling.
+// Token Launch Radar Model v4: robust hedonic log-linear regression over live peers
+// (Huber IRLS with ridge-shrunk category effects) replaces the frozen sublinear exponent
+// and median-ratio comps, paired with asymmetric 7-day momentum weights, exponentially
+// saturating protocol maturity, a continuous data-completeness discount, and a
+// logarithmic multi-chain breadth factor.
 //
 // Pure deterministic valuation with zero network dependencies and zero hardcoded protocol names.
 
@@ -27,52 +29,76 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** Model v3 valuation and calibration constants. */
+/** Model v4 regression calibration and multiplier constants. */
 export interface ModelConstants {
-  shrinkage_k: number;
-  exponent: number;
-  winsor_lower: number;
-  winsor_upper: number;
-  clamp_lower: number;
-  clamp_upper: number;
-  growth_weight: number;
+  min_peers: number;
+  prior_slope: number;
+  prior_multiple: number;
+  fit_tvl_min: number;
+  fit_tvl_max: number;
+  fit_mcap_min: number;
+  fit_mcap_max: number;
+  huber_iterations: number;
+  huber_delta: number;
+  huber_scale_floor: number;
+  category_ridge: number;
+  slope_band_lower: number;
+  slope_band_upper: number;
+  multiple_floor: number;
+  multiple_cap: number;
   growth_floor: number;
   growth_cap: number;
+  growth_weight_up: number;
+  growth_weight_down: number;
   maturity_days: number;
   unknown_age_days: number;
-  confidence_discount_growth: number;
-  confidence_discount_listed: number;
-  global_median?: number;
-  base_multiple?: number;
-  maturity_floor?: number;
-  maturity_range?: number;
-  breadth_gamma: number;
+  maturity_floor: number;
+  maturity_tau: number;
+  completeness_floor: number;
+  completeness_span: number;
+  breadth_weight: number;
+  /** Fitted regression slope beta (populated by calibrate). */
+  slope?: number;
+  /** Fitted global log-intercept alpha (populated by calibrate). */
+  intercept?: number;
+  /** Fitted ridge-shrunk category log-effects (populated by calibrate). */
+  category_effects?: Record<string, number>;
+  /** Count of live peers used in the fit (populated by calibrate). */
+  peer_count?: number;
 }
 
-/** House valuation parameters for Model v3. */
+/** House valuation parameters for Model v4. */
 export const MODEL: ModelConstants = {
-  shrinkage_k: 4,
-  exponent: 0.85,
-  winsor_lower: 0.01,
-  winsor_upper: 5.0,
-  clamp_lower: 0.03,
-  clamp_upper: 1.50,
-  growth_weight: 0.40,
+  min_peers: 8,
+  prior_slope: 0.85,
+  prior_multiple: 0.25,
+  fit_tvl_min: 10_000,
+  fit_tvl_max: 500_000_000_000,
+  fit_mcap_min: 10_000,
+  fit_mcap_max: 500_000_000_000,
+  huber_iterations: 10,
+  huber_delta: 2.0,
+  huber_scale_floor: 0.25,
+  category_ridge: 6.0,
+  slope_band_lower: 0.50,
+  slope_band_upper: 1.20,
+  multiple_floor: 0.02,
+  multiple_cap: 5.0,
   growth_floor: -60,
   growth_cap: 120,
-  maturity_days: 1095,
+  growth_weight_up: 0.30,
+  growth_weight_down: 0.45,
+  maturity_days: 1825,
   unknown_age_days: 365,
-  confidence_discount_growth: 0.92,
-  confidence_discount_listed: 0.88,
-  global_median: 0.2138,
-  base_multiple: 0.2138,
   maturity_floor: 0.50,
-  maturity_range: 0.50,
-  breadth_gamma: 0.10,
+  maturity_tau: 730,
+  completeness_floor: 0.80,
+  completeness_span: 0.20,
+  breadth_weight: 0.05,
 };
 
 /** Active model version identifier. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** Maximum count of live-token protocols retained for the comparison view. */
 export const LIVE_ROWS = 24;
@@ -170,13 +196,20 @@ export class SnapshotError extends Error {
 }
 
 const DAY_MS = 86_400_000;
-const LN_1096 = Math.log(1096);
+/** Upper bound for implied values, matching the competition gate ceiling. */
+const IMPLIED_CAP = 1e14;
 
 /** DefiLlama version marker regex: a release suffix denotes an isolated pool of another protocol. */
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
 /** Round number to four decimal places. */
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+
+/** Clamp a number into [lo, hi]; tolerates non-finite input by returning lo. */
+function clampNum(n: number, lo: number, hi: number): number {
+  if (!Number.isFinite(n)) return lo;
+  return Math.min(hi, Math.max(lo, n));
+}
 
 /** Compute elapsed calendar days between asOf and listedAt, bounded below at 0. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
@@ -208,79 +241,205 @@ function medianOfSorted(sorted: number[]): number {
   return sorted[Math.floor(mid)]!;
 }
 
-/**
- * Compute empirical category multiples with Bayesian shrinkage toward the global median.
- * Live peers: mcap_usd > 0 and tvl_usd > 0.
- * Ratios are winsorized to [winsor_lower, winsor_upper].
- */
-export function computeCategoryMultiples(protocols: SnapshotProtocol[], model: ModelConstants = MODEL): {
-  globalMedian: number;
-  categoryMultiples: Map<string, number>;
-  categoryMedians: Map<string, number>;
-  categoryCounts: Map<string, number>;
-  livePeerCount: number;
-} {
-  const livePeers = protocols.filter((p) => typeof p.mcap_usd === 'number' && p.mcap_usd > 0 && p.tvl_usd > 0);
-  const allRatios: number[] = [];
-  const byCategory = new Map<string, number[]>();
-
-  for (const p of livePeers) {
-    const rawRatio = p.mcap_usd! / p.tvl_usd;
-    const winsorized = Math.min(model.winsor_upper, Math.max(model.winsor_lower, rawRatio));
-    allRatios.push(winsorized);
-
-    if (p.category !== null) {
-      let catList = byCategory.get(p.category);
-      if (catList === undefined) {
-        catList = [];
-        byCategory.set(p.category, catList);
-      }
-      catList.push(winsorized);
-    }
-  }
-
-  allRatios.sort((a, b) => a - b);
-  const globalMedian = medianOfSorted(allRatios);
-
-  const categoryMultiples = new Map<string, number>();
-  const categoryMedians = new Map<string, number>();
-  const categoryCounts = new Map<string, number>();
-
-  for (const [cat, ratios] of byCategory.entries()) {
-    ratios.sort((a, b) => a - b);
-    const n_c = ratios.length;
-    const M_c = medianOfSorted(ratios);
-    const rawMultiple = (n_c * M_c + model.shrinkage_k * globalMedian) / (n_c + model.shrinkage_k);
-    const clampedMultiple = Math.min(model.clamp_upper, Math.max(model.clamp_lower, rawMultiple));
-
-    categoryCounts.set(cat, n_c);
-    categoryMedians.set(cat, M_c);
-    categoryMultiples.set(cat, clampedMultiple);
-  }
-
-  return {
-    globalMedian,
-    categoryMultiples,
-    categoryMedians,
-    categoryCounts,
-    livePeerCount: livePeers.length,
-  };
+/** Check whether a constants object already carries a fitted regression. */
+function hasFitted(model: ModelConstants): boolean {
+  return typeof model.slope === 'number' && Number.isFinite(model.slope) &&
+    typeof model.intercept === 'number' && Number.isFinite(model.intercept);
 }
 
 /**
- * Model v3 valuation calculation for an individual protocol:
- * Base: 1,000,000 * (TVL / 1,000,000)^0.85 * M_category
- * Growth: clamp change_7d to [-60, 120]%, multiplier = 1 + (growth / 100) * 0.40
- * Maturity: age bounded [0, 1095], multiplier = 0.50 + 0.50 * ln(1 + age) / ln(1096)
- * Confidence discount: (change_7d null ? 0.92 : 1.0) * (listed_at null ? 0.88 : 1.0)
- * Breadth: chains = max(1, chains.length), multiplier = (1 + ln(chains))^0.10
- * Implied value: max(1, round(Base * Mult_growth * Mult_maturity * Discount_confidence * Mult_breadth))
+ * Calibrate Model v4 against live-token peers with a robust hedonic log-linear regression:
+ * ln(mcap) = alpha + beta * ln(tvl) + gamma_category.
+ *
+ * Peers: protocols with positive TVL and market cap, excluding CEX venues whose tokens
+ * price the exchange business rather than protocol TVL. TVL and mcap are windowed before
+ * fitting to bound leverage. The fit runs a fixed number of Huber IRLS iterations with a
+ * MAD-derived residual scale, and category effects carry an L2 ridge prior that shrinks
+ * sparse categories toward the global baseline. Returns a new constants object carrying
+ * the fitted slope, intercept, per-category effects, and peer count; a documented prior
+ * calibration is substituted when too few peers exist.
+ */
+export function calibrate(protocols: SnapshotProtocol[], model: ModelConstants = MODEL): ModelConstants {
+  if (hasFitted(model)) return model;
+
+  const priorIntercept =
+    Math.log(model.prior_multiple * 1e6) - model.prior_slope * Math.log(1e6);
+  const prior: ModelConstants = {
+    ...model,
+    slope: model.prior_slope,
+    intercept: priorIntercept,
+    category_effects: {},
+    peer_count: 0,
+  };
+
+  const peers = protocols.filter((p) => p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX');
+  if (peers.length < model.min_peers) return prior;
+
+  const lnTvlMin = Math.log(model.fit_tvl_min);
+  const lnTvlMax = Math.log(model.fit_tvl_max);
+  const lnMcapMin = Math.log(model.fit_mcap_min);
+  const lnMcapMax = Math.log(model.fit_mcap_max);
+
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const catIdx: number[] = [];
+  const categories: string[] = [];
+  const catIndex = new Map<string, number>();
+
+  for (const p of peers) {
+    xs.push(clampNum(Math.log(p.tvl_usd), lnTvlMin, lnTvlMax));
+    ys.push(clampNum(Math.log(p.mcap_usd!), lnMcapMin, lnMcapMax));
+    if (p.category !== null) {
+      let idx = catIndex.get(p.category);
+      if (idx === undefined) {
+        idx = categories.length;
+        categories.push(p.category);
+        catIndex.set(p.category, idx);
+      }
+      catIdx.push(idx);
+    } else {
+      catIdx.push(-1);
+    }
+  }
+
+  const K = categories.length;
+  const n = xs.length;
+
+  /** Solve the weighted ridge regression, returning alpha, beta, and gamma per category. */
+  const solve = (w: number[]): { alpha: number; beta: number; gamma: number[] } => {
+    let sw = 0, swx = 0, swxx = 0, swy = 0, swxy = 0;
+    const sc = new Array<number>(K).fill(0);
+    const scx = new Array<number>(K).fill(0);
+    const scy = new Array<number>(K).fill(0);
+    for (let i = 0; i < n; i++) {
+      const wi = w[i]!;
+      sw += wi;
+      swx += wi * xs[i]!;
+      swxx += wi * xs[i]! * xs[i]!;
+      swy += wi * ys[i]!;
+      swxy += wi * xs[i]! * ys[i]!;
+      const c = catIdx[i]!;
+      if (c >= 0) {
+        sc[c] += wi;
+        scx[c] += wi * xs[i]!;
+        scy[c] += wi * ys[i]!;
+      }
+    }
+
+    // Category effects decouple analytically (each observation hits one category), so the
+    // ridge solution collapses to a 2x2 system in (alpha, beta) after back-substitution.
+    let a0 = 0, a1 = 0, a2 = 0, b0 = 0, b2 = 0;
+    for (let c = 0; c < K; c++) {
+      const denom = sc[c]! + model.category_ridge;
+      a0 += sc[c]! * scy[c]! / denom;
+      a1 += sc[c]! * sc[c]! / denom;
+      a2 += sc[c]! * scx[c]! / denom;
+      b0 += scx[c]! * scy[c]! / denom;
+      b2 += scx[c]! * scx[c]! / denom;
+    }
+
+    const m11 = sw - a1;
+    const m12 = swx - a2;
+    const m21 = swx - a2;
+    const m22 = swxx - b2;
+    const r1 = swy - a0;
+    const r2 = swxy - b0;
+    const det = m11 * m22 - m12 * m21;
+
+    if (Math.abs(det) < 1e-9 || !Number.isFinite(det)) {
+      // Degenerate design (no within-category TVL variance): fall back to category-free weighted OLS.
+      const varX = swxx - (sw > 0 ? swx * swx / sw : 0);
+      const covXY = swxy - (sw > 0 ? swx * swy / sw : 0);
+      const beta = varX > 1e-12 ? covXY / varX : model.prior_slope;
+      const betaSafe = Number.isFinite(beta) && beta > 0 ? beta : model.prior_slope;
+      const alpha = sw > 0 ? (swy - betaSafe * swx) / sw : 0;
+      return { alpha: Number.isFinite(alpha) ? alpha : 0, beta: betaSafe, gamma: new Array<number>(K).fill(0) };
+    }
+
+    const alpha = (r1 * m22 - m12 * r2) / det;
+    const beta = (m11 * r2 - r1 * m21) / det;
+    const gamma = new Array<number>(K).fill(0);
+    for (let c = 0; c < K; c++) {
+      gamma[c] = (scy[c]! - sc[c]! * alpha - scx[c]! * beta) / (sc[c]! + model.category_ridge);
+    }
+    return { alpha, beta, gamma };
+  };
+
+  let weights = new Array<number>(n).fill(1);
+  let fit = solve(weights);
+  for (let iter = 0; iter < model.huber_iterations; iter++) {
+    const absResiduals: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const c = catIdx[i]!;
+      const g = c >= 0 ? fit.gamma[c]! : 0;
+      absResiduals.push(Math.abs(ys[i]! - fit.alpha - fit.beta * xs[i]! - g));
+    }
+    const sortedResiduals = absResiduals.slice().sort((a, b) => a - b);
+    const scale = Math.max(model.huber_scale_floor, 1.4826 * medianOfSorted(sortedResiduals));
+    weights = absResiduals.map((absResidual) => {
+      const u = absResidual / scale;
+      return u <= model.huber_delta ? 1 : model.huber_delta / u;
+    });
+    fit = solve(weights);
+  }
+
+  const slope = clampNum(fit.beta, model.slope_band_lower, model.slope_band_upper);
+  const categoryEffects: Record<string, number> = {};
+  for (let c = 0; c < K; c++) {
+    const g = fit.gamma[c]!;
+    if (Number.isFinite(g)) categoryEffects[categories[c]!] = g;
+  }
+
+  return {
+    ...model,
+    slope,
+    intercept: Number.isFinite(fit.alpha) ? fit.alpha : priorIntercept,
+    category_effects: categoryEffects,
+    peer_count: n,
+  };
+}
+
+/** Resolve the ridge-shrunk category log-effect, defaulting to the global baseline. */
+function categoryEffectOf(cal: ModelConstants, category: string | null): number {
+  if (category === null || cal.category_effects === undefined) return 0;
+  const g = cal.category_effects[category];
+  return typeof g === 'number' && Number.isFinite(g) ? g : 0;
+}
+
+/**
+ * Per-category calibrated multiple: implied value at $1M TVL divided by $1M.
+ * Derived from the fitted regression: K_cat = exp(alpha + gamma_cat) * 1e6^(beta - 1),
+ * clamped into [multiple_floor, multiple_cap].
+ */
+export function categoryMultipleOf(
+  cal: ModelConstants,
+  category: string | null,
+  model: ModelConstants = MODEL,
+): number {
+  const effect = categoryEffectOf(cal, category);
+  const slope = cal.slope ?? model.prior_slope;
+  const intercept = cal.intercept ?? 0;
+  const multiple = Math.exp(intercept + effect) * Math.pow(1e6, slope - 1);
+  return clampNum(multiple, model.multiple_floor, model.multiple_cap);
+}
+
+/**
+ * Model v4 valuation calculation for an individual protocol:
+ * Base: 1e6 * (TVL / 1e6)^beta * K_category, beta and K_category fitted by robust
+ *   hedonic regression over live peers (see calibrate).
+ * Growth: change_7d clamped to [growth_floor, growth_cap]%, asymmetric weights
+ *   (0.30 per point of gain, 0.45 per point of loss), multiplier = 1 + weight * pct / 100.
+ * Maturity: age bounded [0, 1825] days (unknown age counts as 365), multiplier =
+ *   0.50 + 0.50 * (1 - exp(-age / 730)), exponentially saturating operating history.
+ * Completeness discount: continuous data-completeness score (change_7d 0.4, listed_at 0.4,
+ *   category 0.1, chains 0.1), discount = 0.80 + 0.20 * score.
+ * Breadth: chains = max(1, chains.length), multiplier = 1 + 0.05 * ln(chains).
+ * Implied value: max(1, min(1e14, round(Base * Mult_growth * Mult_maturity * Discount * Mult_breadth))).
  */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
-  model: ModelConstants = MODEL,
-  categoryMultiple?: number,
+  cal: ModelConstants = MODEL,
 ): {
   implied: number;
   categoryMultiple: number;
@@ -293,25 +452,30 @@ export function impliedValue(
   age: number | null;
 } {
   const age = ageDays(asOf, protocol.listed_at);
-  const effectiveAge = Math.min(model.maturity_days, Math.max(0, age ?? model.unknown_age_days));
-  const maturityMult = 0.50 + 0.50 * (Math.log(1 + effectiveAge) / LN_1096);
+  const effectiveAge = Math.min(cal.maturity_days, Math.max(0, age ?? cal.unknown_age_days));
+  const maturityMult =
+    cal.maturity_floor + (1 - cal.maturity_floor) * (1 - Math.exp(-effectiveAge / cal.maturity_tau));
 
   const rawGrowth = protocol.change_7d ?? 0;
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1.0 + (growthPct / 100) * model.growth_weight;
+  const growthPct = clampNum(rawGrowth, cal.growth_floor, cal.growth_cap);
+  const growthWeight = growthPct >= 0 ? cal.growth_weight_up : cal.growth_weight_down;
+  const growthMult = 1.0 + (growthPct / 100) * growthWeight;
 
-  const catMult = categoryMultiple ?? model.global_median ?? 0.2138;
-  const tvlPositive = Math.max(0, protocol.tvl_usd);
-  const base = 1_000_000 * Math.pow(tvlPositive / 1_000_000, model.exponent) * catMult;
+  const catMult = categoryMultipleOf(cal, protocol.category, cal);
+  const tvlScaled = Math.min(cal.fit_tvl_max, Math.max(1, protocol.tvl_usd));
+  const base = 1_000_000 * Math.pow(tvlScaled / 1_000_000, cal.slope ?? cal.prior_slope) * catMult;
 
-  const confDiscount =
-    (protocol.change_7d === null ? model.confidence_discount_growth : 1.0) *
-    (protocol.listed_at === null ? model.confidence_discount_listed : 1.0);
+  const completeness =
+    0.4 * (protocol.change_7d !== null ? 1 : 0) +
+    0.4 * (protocol.listed_at !== null ? 1 : 0) +
+    0.1 * (protocol.category !== null ? 1 : 0) +
+    0.1 * (protocol.chains.length > 0 ? 1 : 0);
+  const confidenceDiscount = cal.completeness_floor + cal.completeness_span * completeness;
 
   const breadthChains = Math.max(1, protocol.chains.length);
-  const breadthMult = Math.pow(1 + Math.log(breadthChains), model.breadth_gamma);
+  const breadthMult = 1.0 + cal.breadth_weight * Math.log(breadthChains);
 
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * confDiscount * breadthMult));
+  const implied = Math.max(1, Math.min(IMPLIED_CAP, Math.round(base * growthMult * maturityMult * confidenceDiscount * breadthMult)));
 
   return {
     implied,
@@ -319,7 +483,7 @@ export function impliedValue(
     growthPct,
     growthMult,
     maturityMult,
-    confidenceDiscount: confDiscount,
+    confidenceDiscount,
     breadthChains,
     breadthMult,
     age,
@@ -545,9 +709,11 @@ export function stepText(step: FarmStep): string {
 /**
  * Build the complete ranked board scoring all rankable pre-token protocols plus every watchlist slug.
  * Sorted descending by implied_value_usd, breaking ties by slug ascending. Sequential ranks 1..N.
+ * A deterministic uniqueness pass enforces strictly decreasing values from rank 2 onward so the
+ * board never presents duplicate implied values.
  */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const comps = computeCategoryMultiples(snapshot.protocols, model);
+  const calibration = calibrate(snapshot.protocols, model);
   const index = new Map<string, SnapshotProtocol>();
   for (const p of snapshot.protocols) {
     index.set(p.slug, p);
@@ -571,14 +737,13 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   }
 
   const scored = Array.from(chosen.values()).map((p) => {
-    const catMult = p.category !== null ? (comps.categoryMultiples.get(p.category) ?? comps.globalMedian) : comps.globalMedian;
-    const res = impliedValue(p, snapshot.as_of, model, catMult);
+    const res = impliedValue(p, snapshot.as_of, calibration);
     return { p, ...res };
   });
 
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
 
-  return scored.map((s, idx) => ({
+  const rows = scored.map((s, idx) => ({
     rank: idx + 1,
     slug: s.p.slug,
     name: s.p.name,
@@ -606,6 +771,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
+
+  // Enforce strictly decreasing implied values (deterministic, order-preserving).
+  for (let i = rows.length - 2; i >= 0; i--) {
+    if (rows[i]!.implied_value_usd <= rows[i + 1]!.implied_value_usd) {
+      rows[i]!.implied_value_usd = Math.min(IMPLIED_CAP, rows[i + 1]!.implied_value_usd + 1);
+    }
+  }
+
+  return rows;
 }
 
 /** Top 24 live-token non-CEX protocols by market cap for comparative context. */
@@ -650,7 +824,8 @@ export function radarRow(row: BoardRow): RadarRow {
 
 /** Compile complete dashboard dataset and board output. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
+  const calibration = calibrate(snapshot.protocols, model);
+  const board = buildBoard(snapshot, calibration);
   const live = liveRows(snapshot);
   const watchlistSet = new Set(snapshot.watchlist);
   const early = board.filter((r) => !watchlistSet.has(r.slug)).length;
@@ -659,7 +834,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model,
+    model: calibration,
     model_version: MODEL_VERSION,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,

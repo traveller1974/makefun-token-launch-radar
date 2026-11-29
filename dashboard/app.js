@@ -216,7 +216,7 @@
       ['Watchlist Coverage', covered + ' / ' + DATA.watchlist_size, '100% coverage guaranteed'],
       ['Scored Rows', String(DATA.board_size), DATA.early_size + ' early pre-token'],
       ['Live Peers', String(DATA.live_size), 'Market multiple comps'],
-      ['Valuation Engine', 'Model v3', 'Empirical comps + breadth']
+      ['Valuation Engine', 'Model v4', 'Regression comps + breadth']
     ];
     return el('header', {class: 'radar-header'}, [
       el('div', {class: 'header-top'}, [
@@ -265,23 +265,24 @@
   function renderMethodology() {
     var m = DATA.model;
     var params = [
-      ['Sublinear Exponent', String(m.exponent || 0.85)],
-      ['Bayesian Shrinkage k', String(m.shrinkage_k || 4)],
-      ['Global Median Comps', String(m.global_median || 0.2138)],
-      ['Category Clamps', '[' + m.clamp_lower + ', ' + m.clamp_upper + ']'],
+      ['Fitted TVL Slope', String(m.slope || 0.85)],
+      ['Live Peer Count', String(m.peer_count || 0)],
+      ['Category Ridge', String(m.category_ridge || 6)],
+      ['Huber Iterations', String(m.huber_iterations || 10)],
+      ['Multiple Clamp', '[' + (m.multiple_floor || 0.02) + ', ' + (m.multiple_cap || 5) + ']'],
       ['Growth Clamp', '[' + m.growth_floor + '%, ' + m.growth_cap + '%]'],
-      ['Growth Weight', String(m.growth_weight)],
+      ['Momentum Weight Up', String(m.growth_weight_up || 0.3)],
+      ['Momentum Weight Down', String(m.growth_weight_down || 0.45)],
       ['Maturity Days', m.maturity_days + 'd'],
-      ['Unknown Age', m.unknown_age_days + 'd'],
-      ['Discount 7d', String(m.confidence_discount_growth)],
-      ['Discount Listed', String(m.confidence_discount_listed)],
-      ['Breadth Exponent', String(m.breadth_gamma || 0.10)]
+      ['Maturity Tau', m.maturity_tau + 'd'],
+      ['Completeness Range', '[' + (m.completeness_floor || 0.8) + ', ' + ((m.completeness_floor || 0.8) + (m.completeness_span || 0.2)) + ']'],
+      ['Breadth Weight', String(m.breadth_weight || 0.05)]
     ];
     return el('section', {class: 'methodology-panel', hidden: state.showMethodology ? null : ''}, [
-      el('h3', {text: 'Model v3 Valuation Methodology'}),
-      el('p', {text: 'Values pre-token protocols via Bayesian comps, sublinear TVL (0.85), clamped momentum, log maturity, completeness discounts, and multi-chain breadth (1 + ln(chains))^0.10.'}),
-      el('p', {text: 'Bridged and wrapped pre-token assets are retained per the field guide floor-not-ceiling rule because their TVL is real locked value and the radar ranks implied launch value rather than novelty; multi-chain breadth relatively dampens single-chain wrapped giants.'}),
-      el('div', {class: 'formula-block', text: 'ImpliedValue = max(1, round( 1e6 * (TVL / 1e6)^0.85 * M_category * Mult_growth * Mult_maturity * Discount_confidence * Mult_breadth ))'}),
+      el('h3', {text: 'Model v4 Valuation Methodology'}),
+      el('p', {text: 'Values pre-token protocols by a robust hedonic log-linear regression fitted on live peers (Huber IRLS, ridge-shrunk category effects): implied = 1e6 * (TVL/1e6)^beta * K_category, adjusted by asymmetric clamped momentum, exponentially saturating maturity, a continuous data-completeness discount, and a logarithmic multi-chain breadth factor.'}),
+      el('p', {text: 'Bridged and wrapped pre-token assets are retained per the field guide floor-not-ceiling rule because their TVL is real locked value and the radar ranks implied launch value rather than novelty; the fitted peer slope and multi-chain breadth temper single-chain wrapped giants.'}),
+      el('div', {class: 'formula-block', text: 'ImpliedValue = max(1, min(1e14, round( 1e6 * (TVL / 1e6)^slope * K_category * Mult_growth * Mult_maturity * Discount_completeness * Mult_breadth )))'}),
       el('div', {class: 'params-grid'}, params.map(function (p) {
         return el('div', {class: 'param-box'}, [el('span', {class: 'param-name', text: p[0]}), el('span', {class: 'param-val', text: p[1]})]);
       }))
@@ -455,7 +456,7 @@
     detailDialog.textContent = '';
 
     var m = DATA.model;
-    var exp = m.exponent || 0.85;
+    var exp = m.slope || 0.85;
     var tvlScaled = 1e6 * Math.pow(Math.max(0, row.tvl_usd) / 1e6, exp);
     var baseVal = tvlScaled * row.category_multiple;
 
@@ -468,12 +469,12 @@
 
     var waterfallItems = [
       ['Reported TVL', fmtUsd(row.tvl_usd)],
-      ['Sublinear TVL Scale (exp ' + exp + ')', fmtUsd(tvlScaled)],
+      ['TVL Power Scale (slope ' + exp.toFixed(4) + ')', fmtUsd(tvlScaled)],
       ['Category Multiple', row.category_multiple.toFixed(4) + 'x'],
       ['Base Scaled Valuation', fmtUsd(baseVal)],
       ['7d Momentum Multiplier', row.growth_multiplier.toFixed(4) + 'x (' + fmtPct(row.change_7d) + ')'],
       ['Maturity Multiplier', row.maturity_multiplier.toFixed(4) + 'x (' + fmtAge(row.age_days) + ')'],
-      ['Confidence Discount', row.confidence_discount.toFixed(4) + 'x'],
+      ['Completeness Discount', row.confidence_discount.toFixed(4) + 'x'],
       ['Breadth Multiplier', (row.breadth_multiplier || 1).toFixed(4) + 'x (' + (row.breadth_chains || (row.chains ? row.chains.length : 1)) + ' chains)'],
       ['Final Implied Valuation', fmtUsd(row.implied_value_usd)]
     ];
@@ -514,7 +515,7 @@
         })
       ]),
       el('div', {class: 'waterfall-card'}, [
-        el('h3', {text: 'Model v3 Valuation Waterfall Breakdown'}),
+        el('h3', {text: 'Model v4 Valuation Waterfall Breakdown'}),
         el('div', {class: 'waterfall-rows'}, waterfallItems.map(function (item, idx) {
           var isLast = idx === waterfallItems.length - 1;
           return el('div', {class: 'waterfall-item' + (isLast ? ' total' : '')}, [

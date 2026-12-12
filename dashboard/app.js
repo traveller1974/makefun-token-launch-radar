@@ -156,15 +156,28 @@
     return 'Deposit $' + cap + ' of assets into ' + n + "\x27s verified protocol smart contracts on " + ch + ' and hold position.';
   }
 
+  function fmtUsdShort(v) {
+    if (v >= 1e9) return '$' + (v / 1e9).toFixed(2) + 'B';
+    if (v >= 1e6) return '$' + (v / 1e6).toFixed(1) + 'M';
+    if (v >= 1e3) return '$' + Math.round(v / 1e3) + 'K';
+    return '$' + Math.round(v);
+  }
+
+  // Two-tranche deployment; numeric abort (-25% TVL) and unwind (-30% TVL) lines,
+  // weekly session count and modeled total gas are all derived from snapshot fields.
   function getFarmSteps(p) {
     var ch = chainOf(p), cap = capitalFor(p.tvl_usd), h = holdDaysFor(p.age_days), gas = cap >= 150 ? 8 : 4;
+    var probe = Math.round(cap * 0.4), core = cap - probe, sessions = Math.ceil(h / 7);
+    var abortLine = fmtUsdShort(p.tvl_usd * 0.75), unwindLine = fmtUsdShort(p.tvl_usd * 0.70);
+    var secondChain = p.chains && p.chains.length > 1 ? p.chains[1] : null;
+    var gasLow = 2 + gas + sessions + 2, gasHigh = 3 + gas + sessions * 2 + 4;
     return [
-      { n: 1, text: 'Generate a dedicated, isolated airdrop wallet on ' + ch + ' funded with native gas to interact with ' + p.name + ', isolating ' + categoryRisk(p) + ' risk from primary holdings.', cost: 'approx $2-3 gas for initial funding', time: '5 minutes' },
-      { n: 2, text: actionFor(p, cap, ch), cost: '$' + cap + ' capital plus approx $' + gas + ' gas', time: '15 minutes setup' },
-      { n: 3, text: 'Execute weekly onchain interactions on ' + ch + ' (' + weeklyActionFor(p) + ') to establish consistent organic usage on ' + p.name + '.', cost: 'approx $1-2 in network gas weekly', time: '5-10 minutes weekly' },
-      { n: 4, text: 'Maintain active capital deployed for at least ' + h + ' days across multiple snapshot cutoff dates.', cost: '$' + cap + ' capital stays locked', time: h + ' days duration' },
-      { n: 5, text: "Monitor points and eligibility strictly through " + p.name + "'s verified official domain on " + ch + " and bookmark authentic portal links.", cost: 'zero additional cost', time: '5 minutes' },
-      { n: 6, text: 'Log all transaction hashes, ' + exitActionFor(p) + ' from ' + p.name + ' on ' + ch + ', and revoke all smart contract allowances.', cost: 'standard network fee to withdraw and revoke', time: '10 minutes' }
+      { n: 1, text: 'Generate a dedicated, isolated airdrop wallet on ' + ch + ' funded with native gas to interact with ' + p.name + ', isolating ' + categoryRisk(p) + ' risk from primary holdings. Record snapshot TVL ' + fmtUsdShort(p.tvl_usd) + '; abort before funding if TVL falls below ' + abortLine + ' (-25%).', cost: 'approx $2-3 gas for initial funding', time: '5 minutes' },
+      { n: 2, text: actionFor(p, probe, ch) + ' Add the remaining $' + core + ' on day 7 only if TVL stays above ' + abortLine + (secondChain ? ', and route at least one qualifying transaction on ' + secondChain + ' as well.' : '.'), cost: '$' + cap + ' capital in two tranches ($' + probe + ' + $' + core + ') plus approx $' + gas + ' gas', time: '15 minutes setup, second tranche day 7' },
+      { n: 3, text: 'Run ' + sessions + ' weekly onchain sessions on ' + ch + ' (' + weeklyActionFor(p) + ') to establish consistent organic usage on ' + p.name + '; skip a session and halve exposure if 7-day TVL change drops below -15%.', cost: 'approx $1-2 gas per session, $' + sessions + '-' + (sessions * 2) + ' total', time: '5-10 minutes weekly, ' + sessions + ' sessions' },
+      { n: 4, text: 'Maintain active capital deployed for at least ' + h + ' days across multiple snapshot cutoff dates. Exit early if TVL falls below ' + unwindLine + ' (-30% from snapshot) or 7-day change is below -20% at two consecutive weekly checks.', cost: '$' + cap + ' capital stays locked', time: h + ' days duration' },
+      { n: 5, text: "Monitor points and eligibility strictly through " + p.name + "'s verified official domain on " + ch + ' and bookmark authentic portal links. Check TVL against the ' + abortLine + ' abort line every 7 days (' + sessions + ' checks) and log each reading.', cost: 'zero additional cost', time: '5 minutes per weekly check' },
+      { n: 6, text: 'Log all transaction hashes, ' + exitActionFor(p) + ' from ' + p.name + ' on ' + ch + ', and revoke all smart contract allowances.', cost: 'approx $2-4 network fee to withdraw and revoke; modeled total plan gas approx $' + gasLow + '-' + gasHigh + ' plus $' + cap + ' capital at risk', time: '10 minutes' }
     ];
   }
 
@@ -233,7 +246,8 @@
           el('span', {class: 'stat-value', text: s[1]}),
           el('span', {class: 'stat-sub', text: s[2]})
         ]);
-      }))
+      })),
+      el('div', {class: 'method-strip', text: 'Implied = 1e6\u00b7(TVL/1e6)^slope \u00b7 K_category \u00b7 momentum \u00b7 maturity \u00b7 completeness \u00b7 breadth \u2014 slope ' + (DATA.model.slope || 0.85).toFixed(3) + ' fitted on ' + (DATA.model.peer_count || 0) + ' live peers (Huber IRLS, ridge 6). Farm plans carry numeric abort/exit lines from snapshot TVL.'})
     ]);
   }
 

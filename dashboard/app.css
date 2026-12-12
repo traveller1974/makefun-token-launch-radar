@@ -99,3 +99,5 @@ dialog.detail-drawer::backdrop{background:rgba(5,8,14,0.75)}
 .param-name{color:var(--txm)}
 .param-val{font:600 12px var(--mono);color:var(--cyan)}
 @media (max-width:900px){.radar-shell{padding:14px 10px 40px}.filter-bar{flex-direction:column;align-items:stretch}.filter-input{min-width:100%}.filter-toggle-btn,.clear-btn{align-self:stretch;justify-content:center}.filter-count{margin-left:0;text-align:center}dialog.detail-drawer{width:100vw}}
+
+.method-strip{padding:8px 12px;background:var(--bg1);border:1px solid var(--bd);border-radius:var(--rmd);font:12.5px/1.5 var(--mono);color:var(--txm)}

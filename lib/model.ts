@@ -656,43 +656,63 @@ function exitActionFor(p: SnapshotProtocol): string {
   return 'redeem all deposited capital, settle outstanding protocol balances and claim rewards';
 }
 
-/** Formulate complete 6-step protocol farming strategy derived purely from protocol metrics. */
+/** Compact USD label for farm-plan trigger lines (deterministic, snapshot-derived). */
+function fmtUsdShort(v: number): string {
+  if (v >= 1e9) return '$' + (v / 1e9).toFixed(2) + 'B';
+  if (v >= 1e6) return '$' + (v / 1e6).toFixed(1) + 'M';
+  if (v >= 1e3) return '$' + Math.round(v / 1e3) + 'K';
+  return '$' + Math.round(v);
+}
+
+/**
+ * Formulate complete 6-step protocol farming strategy derived purely from protocol metrics.
+ * Capital is deployed in two tranches; every step carries a numeric trigger derived from
+ * snapshot TVL (abort line -25%, unwind line -30%), a weekly session count from the hold
+ * horizon, and a modeled total gas range, so plans differ per protocol, not by template.
+ */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p.tvl_usd);
   const hold = holdDaysFor(age);
-  const action = actionFor(p, capital, chain);
   const gasEstimate = capital >= 150 ? 8 : 4;
+  const probe = Math.round(capital * 0.4);
+  const core = capital - probe;
+  const sessions = Math.ceil(hold / 7);
+  const abortLine = fmtUsdShort(p.tvl_usd * 0.75);
+  const unwindLine = fmtUsdShort(p.tvl_usd * 0.70);
+  const secondChain = p.chains.length > 1 ? p.chains[1]! : null;
+  const gasLow = 2 + gasEstimate + sessions + 2;
+  const gasHigh = 3 + gasEstimate + sessions * 2 + 4;
 
   return [
     {
-      text: `Generate a dedicated, isolated airdrop wallet on ${chain} funded with native gas to interact with ${p.name}, isolating ${categoryRisk(p)} risk from primary holdings.`,
+      text: `Generate a dedicated, isolated airdrop wallet on ${chain} funded with native gas to interact with ${p.name}, isolating ${categoryRisk(p)} risk from primary holdings. Record snapshot TVL ${fmtUsdShort(p.tvl_usd)}; abort before funding if TVL falls below ${abortLine} (-25%).`,
       cost: 'approx $2-3 gas for initial funding',
       time: '5 minutes',
     },
     {
-      text: action,
-      cost: `$${capital} capital plus approx $${gasEstimate} gas`,
-      time: '15 minutes setup',
+      text: actionFor(p, probe, chain) + ` Add the remaining $${core} on day 7 only if TVL stays above ${abortLine}` + (secondChain ? `, and route at least one qualifying transaction on ${secondChain} as well.` : '.'),
+      cost: `$${capital} capital in two tranches ($${probe} + $${core}) plus approx $${gasEstimate} gas`,
+      time: '15 minutes setup, second tranche day 7',
     },
     {
-      text: `Execute weekly onchain interactions on ${chain} (${weeklyActionFor(p)}) to establish consistent organic usage on ${p.name}.`,
-      cost: 'approx $1-2 in network gas weekly',
-      time: '5-10 minutes weekly',
+      text: `Run ${sessions} weekly onchain sessions on ${chain} (${weeklyActionFor(p)}) to establish consistent organic usage on ${p.name}; skip a session and halve exposure if 7-day TVL change drops below -15%.`,
+      cost: `approx $1-2 gas per session, $${sessions}-${sessions * 2} total`,
+      time: `5-10 minutes weekly, ${sessions} sessions`,
     },
     {
-      text: `Maintain active capital deployed for at least ${hold} days across multiple snapshot cutoff dates.`,
+      text: `Maintain active capital deployed for at least ${hold} days across multiple snapshot cutoff dates. Exit early if TVL falls below ${unwindLine} (-30% from snapshot) or 7-day change is below -20% at two consecutive weekly checks.`,
       cost: `$${capital} capital stays locked`,
       time: `${hold} days duration`,
     },
     {
-      text: `Monitor points and eligibility strictly through ${p.name}'s verified official domain on ${chain} and bookmark authentic portal links.`,
+      text: `Monitor points and eligibility strictly through ${p.name}'s verified official domain on ${chain} and bookmark authentic portal links. Check TVL against the ${abortLine} abort line every 7 days (${sessions} checks) and log each reading.`,
       cost: 'zero additional cost',
-      time: '5 minutes',
+      time: '5 minutes per weekly check',
     },
     {
       text: `Log all transaction hashes, ${exitActionFor(p)} from ${p.name} on ${chain}, and revoke all smart contract allowances.`,
-      cost: 'standard network fee to withdraw and revoke',
+      cost: `approx $2-4 network fee to withdraw and revoke; modeled total plan gas approx $${gasLow}-${gasHigh} plus $${capital} capital at risk`,
       time: '10 minutes',
     },
   ];

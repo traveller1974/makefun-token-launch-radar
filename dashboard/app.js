@@ -401,14 +401,14 @@
           el('button', {
             type: 'button',
             class: 'btn-action',
-            text: 'Farm Plan →',
+            text: '$' + capitalFor(r.tvl_usd) + ' · ' + holdDaysFor(r.age_days) + 'd →',
             onclick: function (e) { e.stopPropagation(); openDetail(r.slug); }
           })
         ])
       ]));
     });
 
-    var cols = [['rank','Rank'],['name','Protocol'],['category','Category'],[null,'Chain'],['tvl','TVL'],['change','7d'],['age','Maturity'],['implied','Implied Value'],[null,'Action']];
+    var cols = [['rank','Rank'],['name','Protocol'],['category','Category'],[null,'Chain'],['tvl','TVL'],['change','7d'],['age','Maturity'],['implied','Implied Value'],[null,'Farm Plan']];
 
     return el('div', {class: 'board-panel'}, [
       el('div', {class: 'table-wrap'}, [
